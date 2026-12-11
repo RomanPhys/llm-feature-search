@@ -1,106 +1,40 @@
-# LLM-признаки из транзакций: польза от модели или от перебора
+# LLM-assisted feature search on bank transactions
 
-Проект к заданию отбора на кафедру Математики ИИ (ФПМИ МФТИ и Сбер), задача 10. Идея в том, чтобы LLM
-предлагала признаки из истории банковских транзакций для градиентного бустинга. Здесь я проверяю, откуда
-берётся прирост качества: от самой LLM или просто от того, что перебрано больше кандидатов.
+[Русская версия](README.ru.md)
 
-## Идея
+Built for a selection task at MIPT / Sber (Department of AI Mathematics, task 10). The idea is to let an LLM propose transaction features for LightGBM on [Rosbank Churn](https://huggingface.co/datasets/dllllb/rosbank-churn) (5,000 labeled clients, 490,513 transactions) and test whether any gain comes from the LLM itself or just from trying more candidates.
 
-Признаки задаются грамматикой, а не произвольным кодом. Каждый признак это нормированный агрегат по
-транзакциям за последние w дней, прошедшим фильтр.
+## Setup
 
-* Агрегаты: count, sum, mean, std, max, дни с последней операции, активные дни, число разных MCC.
-* Окна: 7, 30, 90, 180 дней или вся история. Окно всегда заканчивается в момент прогноза, поэтому
-  утечка из будущего невозможна по построению.
-* Фильтры: группа MCC, список кодов или значение категориального поля.
-* Нормировки: доля от того же агрегата без фильтра или отношение к тому же агрегату в более длинном окне.
+Instead of generating arbitrary Python code, every candidate comes from a small feature grammar: an aggregation (`count`, `sum`, `mean`, `std`, `max`, days since last op, active days, distinct MCCs), a lookback window ending at the prediction cutoff (so no future leakage), a filter (MCC group, code list, or categorical value), and an optional normalization.
 
-## Что сравнивается
+Claude only saw the task description and field schema ([llm/prompt.md](llm/prompt.md)) - no transaction rows and no labels. Invalid proposals are filtered out automatically, and the generated set is saved in [llm/features_churn.json](llm/features_churn.json).
 
-У всех источников кандидатов одинаковые данные и разбиение, один стартовый набор F0, одно число
-кандидатов, одна модель и одно правило отбора. Отличается только то, кто выбирает кандидатов.
+All three candidate sources share the same data split, base feature set `F0`, LightGBM model, candidate budget, and selection rule:
+- `random_raw` - samples from the grammar using frequent raw MCC codes and categorical values.
+- `random_groups` - same, but uses semantic MCC groups proposed by the LLM.
+- `llm` - lets the LLM pick features within the same grammar and groups.
 
-| источник | что знает |
-|---|---|
-| random_raw | грамматику, отдельные частые коды MCC и значения других категориальных полей |
-| random_groups | то же, но вместо отдельных кодов MCC смысловые группы, которые придумала LLM |
-| llm | грамматику и группы, и сама выбирает признаки |
+I test two selection rules: `naive` (keep anything with positive val ROC-AUC gain, as in CAAFE) and `strict` (require significance under paired bootstrap + Holm correction), with a single final check on the held-out test split.
 
-Разница random_groups и random_raw показывает вклад групп, разница llm и random_groups вклад выбора кандидатов.
+## Run 1 and what I fixed
 
-Каждый источник я проверяю с двумя правилами отбора. Правило naive принимает признак, если прирост
-ROC-AUC на валидации больше нуля, так делает CAAFE. Правило strict принимает его, только если прирост
-значим по парному бутстрэпу после поправки Холма. Финальная проверка одна, на отложенном тесте, с парным
-бутстрэпом против F0. Разрыв между приростом на валидации и на тесте показывает, насколько отбор переобучился.
+On the first run (weak `F0` of 15 general aggregates, 0.702 test ROC-AUC, 3 seeds), two LLM features passed `strict` and added +0.037 ROC-AUC on test (95% CI [+0.017, +0.058]). Both tracked card top-ups (recency and amount trend - basically whether salary stopped landing on the card).
 
-## Запуск
+The problem was that this comparison wasn't actually fair:
+- `F0` didn't have top-up features at all, so the LLM was picking up low-hanging fruit.
+- `random_groups` lacked operation-type filters, which is exactly where the top-up signal lived.
+- Under `naive`, variance across 3 seeds was huge (`+0.002` to `+0.079` for `random_raw`).
 
-Удобнее всего в Google Colab, там есть LightGBM и доступ к Hugging Face.
+I updated the code to use a stronger `F0` (including operation-type shares), matched filters across both random controls, and bumped the setup to 10 seeds. Results for Run 2 aren't logged here yet.
 
-```
-!git clone https://github.com/RomanPhys/llm-feature-search.git
-%cd llm-feature-search
-!pip install -q lightgbm huggingface_hub
+## Running it
+
+Easiest way is Google Colab (~15-25 min for the full notebook):
+
+```bash
+pip install -r requirements.txt
+python tests/test_core.py
 ```
 
-Дальше открыть notebooks/llm_feature_search.ipynb и выполнить все ячейки. Данные Rosbank Churn
-скачиваются с Hugging Face (dllllb/rosbank-churn), весь прогон занимает примерно 15–25 минут.
-Проверки кода запускаются командой `python tests/test_core.py`.
-
-## Предложения LLM
-
-Предложения в llm/features_churn.json я получил одним запросом к LLM (Claude) с промптом из
-llm/prompt.md. Модели передавались только описание задачи и схема полей, без транзакций и без меток.
-Предложения, которые не проходят проверку грамматики или ссылаются на коды, которых нет в данных,
-отбрасываются автоматически. В ноутбуке есть ячейка, которая запрашивает предложения у любой LLM
-через OpenAI-совместимый API, например у локальной модели в vLLM.
-
-## Результаты
-
-### Запуск 1: слабый F0, 3 сида
-
-Rosbank, 5000 клиентов с меткой (490 513 транзакций, доля оттока 0.553), разбиение 60/20/20.
-F0 из 15 общих агрегатов даёт на тесте ROC-AUC 0.702. Прирост ROC-AUC на тесте к F0:
-
-| источник | правило strict | правило naive |
-|---|---|---|
-| llm | 2 признака, +0.037 [+0.017; +0.058] | 10 признаков, +0.035 |
-| random_raw | значимый признак в 1 из 3 сидов (+0.062) | от +0.002 до +0.079 |
-| random_groups | 0 из 3 | от +0.012 до +0.055 |
-
-Оба признака LLM про пополнения карты: давность последнего пополнения и тренд суммы пополнений.
-Это понятный сигнал оттока, зарплата перестала приходить на эту карту.
-
-Что я из этого вынес и исправил:
-* у random_groups не было фильтров по типу операции, а сигнал сидел именно там, поэтому сравнение было
-  нечестным; теперь у обоих случайных пулов одинаковые фильтры, кроме описания MCC;
-* F0 был слабым и не знал о пополнениях вообще; теперь по умолчанию F0 содержит доли операций по типам
-  и частым MCC, и признаку надо добавить что-то сверх этого;
-* при мягком правиле разброс между сидами огромный, поэтому сидов теперь 10, а главная величина это доля
-  запусков, где найден значимый на тесте набор.
-
-### Запуск 2: сильный F0, 10 сидов
-
-Будет здесь после прогона.
-
-## Ограничения
-
-* Синтетические данные (make_synthetic) нужны только для проверки кода. Сигнал в них заложен вручную,
-  поэтому выводы о пользе LLM по ним делать нельзя.
-* Один датасет, одно разбиение, один запрос к LLM без обратной связи. Бюджет уравнен по числу кандидатов,
-  а не по времени.
-* В Rosbank метки оттока есть примерно у 5 тыс. клиентов, поэтому интервалы широкие, и отсутствие
-  значимой разницы не доказывает, что её нет вообще. Для ориентира: в статье EAFD на Rosbank CoLES даёт
-  ROC-AUC 0.835, Featuretools поверх CoLES 0.863, CAAFE 0.870, EAFD 0.872.
-
-## Структура
-
-```
-notebooks/llm_feature_search.ipynb   основной эксперимент
-src/data.py        загрузка Rosbank, синтетика, разбиение клиентов
-src/dsl.py         грамматика признаков и их расчёт
-src/search.py      случайный поиск, проверка предложений LLM, запрос к LLM по API
-src/evaluate.py    прирост AUC, парный бутстрэп, поправка Холма, отбор, проверка на тесте
-llm/               промпт и ответ LLM
-tests/test_core.py проверки окон, нормировок и поправки Холма
-```
+Open [notebooks/llm_feature_search.ipynb](notebooks/llm_feature_search.ipynb) and run all cells. By default it uses the saved JSON proposals; there is also an optional cell for querying any OpenAI-compatible API if you want fresh candidates. More details on the grammar and Run 1 seed breakdowns are in [README.ru.md](README.ru.md).
